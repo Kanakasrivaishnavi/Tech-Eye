@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Restricted Zone Monitor</title>
+
+    <!-- Bootstrap 5 CDN -->
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+      .video-card { position: relative; }
+      .video-canvas { position: absolute; left: 0; top: 0; z-index: 2; }
+      .video-img { display:block; width:100%; height:auto; }
+    </style>
+  </head>
+  <body class="bg-light">
+    <div class="container py-4">
+      <h2 class="mb-4">Restricted Zone Monitor</h2>
+
+      <div class="row">
+        {% for cam in cameras %}
+        <div class="col-md-6 mb-4">
+          <div class="card video-card">
+            <div class="card-header d-flex justify-content-between align-items-center">
+              <strong>{{ cam.name }}</strong>
+              <div>
+                <button class="btn btn-sm btn-success save-zone" data-cam="{{ cam.idx }}">Save Zone</button>
+                <button class="btn btn-sm btn-warning clear-zone" data-cam="{{ cam.idx }}">Clear Zone</button>
+                <button class="btn btn-sm btn-secondary toggle-alert" data-cam="{{ cam.idx }}">Toggle Alerts</button>
+              </div>
+            </div>
+            <div class="card-body p-0" style="position:relative;">
+              <!-- streaming image -->
+              <img id="video-{{ cam.idx }}" class="video-img" src="/video_feed/{{ cam.idx }}" alt="Camera {{ cam.idx }}">
+              <!-- canvas overlay for drawing -->
+              <canvas id="canvas-{{ cam.idx }}" class="video-canvas"></canvas>
+            </div>
+            <div class="card-footer small text-muted">
+              Click on video to add polygon points. Double-click to close polygon.
+            </div>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+
+    <script>
+      // State for each camera
+      const cams = {};
+      document.querySelectorAll("[id^='video-']").forEach(img => {
+        const camId = parseInt(img.id.split("-")[1]);
+        cams[camId] = {
+          imgElem: img,
+          canvas: document.getElementById("canvas-" + camId),
+          ctx: null,
+          polygon: [],
+          closed: false
+        };
+
+        // Keep canvas size matching image
+        function resizeCanvas() {
+          const c = cams[camId];
+          const rect = c.imgElem.getBoundingClientRect();
+          c.canvas.width = rect.width;
+          c.canvas.height = rect.height;
+          c.canvas.style.width = rect.width + "px";
+          c.canvas.style.height = rect.height + "px";
+          c.canvas.style.left = c.imgElem.offsetLeft + "px";
+          c.canvas.style.top = c.imgElem.offsetTop + "px";
+          c.ctx = c.canvas.getContext("2d");
+          drawPolygon(camId);
+        }
+        // resize on load and periodically (because streamed image may change size)
+        img.onload = resizeCanvas;
+        window.addEventListener("resize", resizeCanvas);
+        setInterval(resizeCanvas, 1000);
+
+        // load saved polygon from server
+        fetch("/load_zone/" + camId).then(r => r.json()).then(data => {
+          if (data.polygon) {
+            cams[camId].polygon = data.polygon;
+            cams[camId].closed = data.polygon.length >= 3;
+            drawPolygon(camId);
+          }
+        });
+
+        // drawing handlers
+        c = cams[camId];
+        c.canvas.addEventListener("click", (ev) => {
+          if (c.closed) return;
+          const rect = c.canvas.getBoundingClientRect();
+          const x = Math.round((ev.clientX - rect.left));
+          const y = Math.round((ev.clientY - rect.top));
+          c.polygon.push([x, y]);
+          drawPolygon(camId);
+        });
+
+        c.canvas.addEventListener("dblclick", (ev) => {
+          // double click closes polygon if 3+ points
+          if (c.polygon.length >= 3) {
+            c.closed = true;
+            drawPolygon(camId);
+          }
+        });
+      });
+
+      function drawPolygon(camId) {
+        const c = cams[camId];
+        if (!c.ctx) return;
+        const ctx = c.ctx;
+        ctx.clearRect(0,0,c.canvas.width,c.canvas.height);
+        if (c.polygon.length === 0) return;
+        // draw lines
+        ctx.beginPath();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "rgba(255,0,0,0.9)";
+        ctx.fillStyle = "rgba(255,0,0,0.2)";
+        ctx.moveTo(c.polygon[0][0], c.polygon[0][1]);
+        for (let i = 1; i < c.polygon.length; i++) {
+          ctx.lineTo(c.polygon[i][0], c.polygon[i][1]);
+        }
+        if (c.closed) ctx.closePath();
+        ctx.stroke();
+        if (c.closed) ctx.fill();
+
+        // draw points
+        for (const p of c.polygon) {
+          ctx.beginPath();
+          ctx.arc(p[0], p[1], 4, 0, Math.PI*2);
+          ctx.fillStyle = "white";
+          ctx.fill();
+          ctx.strokeStyle = "black";
+          ctx.stroke();
+        }
+      }
+
+      // Buttons
+      document.querySelectorAll(".save-zone").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const cam = parseInt(btn.dataset.cam);
+          const payload = { cam, polygon: cams[cam].polygon };
+          fetch("/save_zone", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          }).then(r => r.json()).then(j => {
+            if (j.ok) alert("Zone saved.");
+            else alert("Error saving zone.");
+          });
+        });
+      });
+
+      document.querySelectorAll(".clear-zone").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const cam = parseInt(btn.dataset.cam);
+          fetch("/clear_zone", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ cam })
+          }).then(r => r.json()).then(j => {
+            if (j.ok) {
+              cams[cam].polygon = [];
+              cams[cam].closed = false;
+              drawPolygon(cam);
+              alert("Zone cleared.");
+            } else alert("Error clearing zone.");
+          });
+        });
+      });
+
+      document.querySelectorAll(".toggle-alert").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const cam = parseInt(btn.dataset.cam);
+          fetch("/toggle_alert", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ cam })
+          }).then(r => r.json()).then(j => {
+            if (j.ok) alert("Toggled alert. Now: " + (j.enabled ? "Enabled" : "Disabled"));
+            else alert("Error toggling.");
+          });
+        });
+      });
+    </script>
+  </body>
+</html>
